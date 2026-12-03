@@ -1,0 +1,163 @@
+extends Node
+# Godot 3.6. Child of the world, next to OceanHolder.
+# Put every object that should make foam in the group "foam_makers".
+
+export(NodePath) var ocean_path := NodePath("../OceanHolder")
+export var reach := 1.0            # mesh this far under/over the surface still makes foam
+export var spacing := 0.6          # distance moved before a new foam spot
+export var lifetime := 2.5         # seconds a spot lasts
+export var start_radius := 0.8
+export var grow_speed := 0.7
+export var strength := 0.9
+export var still_speed := 0.4      # slower than this (units/second) counts as standing still
+export var ring_radius := 2.5      # size of the rings around a still object
+export var updates_per_second := 20.0
+export var debug := false
+
+const SLOTS := 16                  # must match the shader
+const STILL_SLOTS := 4             # must match the shader
+
+var _cells := {}                   # grid cell -> water surface height
+var _cell_size := Vector2.ONE
+var _grid_origin := Vector2.ZERO
+var _materials := []
+var _spots := []                   # [position, birth time]
+var _last := {}                    # instance id -> last position
+var _extents := {}                 # instance id -> Vector2(bottom, top) relative to origin
+var _time := 0.0
+var _wait := 0.0
+var _dirty := false
+var _prev := {}                    # instance id -> position at the previous update
+var _calm := {}                    # instance id -> ring strength 0..1
+var _prev_time := 0.0
+
+func _ready():
+	call_deferred("_cache_ocean")  # after the whole world is ready
+
+# runs once: thousands of water boxes become a dictionary lookup
+func _cache_ocean():
+	var ocean = get_node_or_null(ocean_path)
+	if ocean == null:
+		push_warning("FOAM: ocean_path not found")
+		return
+	var seen_materials := {}
+	var first := true
+	for node in ocean.get_children():
+		if not (node is MeshInstance) or node.mesh == null:
+			continue
+		var m = node.material_override
+		if m == null:
+			m = node.get_surface_material(0)
+		if m == null:
+			m = node.mesh.surface_get_material(0)
+		if not (m is ShaderMaterial):
+			continue
+		seen_materials[m] = true
+		var box: AABB = node.get_transformed_aabb()
+		var center := Vector2(box.position.x + box.size.x * 0.5, box.position.z + box.size.z * 0.5)
+		if first:
+			first = false
+			_cell_size = Vector2(box.size.x, box.size.z)
+			_grid_origin = center
+		_cells[_cell(center)] = box.end.y
+	_materials = seen_materials.keys()
+	if debug:
+		print("FOAM: cached ", _cells.size(), " water boxes, ", _materials.size(), " material(s)")
+
+func _cell(p: Vector2) -> Vector2:
+	return ((p - _grid_origin) / _cell_size).round()
+
+# mesh height of an object, measured once and then reused
+func _extent(obj) -> Vector2:
+	var id = obj.get_instance_id()
+	if _extents.has(id):
+		return _extents[id]
+	var h := _scan(obj, Vector2(INF, -INF))
+	if h.x > h.y:
+		return Vector2.ZERO        # no mesh yet: try again next time
+	var y: float = obj.global_transform.origin.y
+	_extents[id] = h - Vector2(y, y)
+	return _extents[id]
+
+func _scan(node, h: Vector2) -> Vector2:
+	if node is MeshInstance and node.mesh != null:
+		var b: AABB = node.get_transformed_aabb()
+		h.x = min(h.x, b.position.y)
+		h.y = max(h.y, b.end.y)
+	for child in node.get_children():
+		h = _scan(child, h)
+	return h
+
+func _process(delta)->void:
+	foamProcess(delta)
+
+func foamProcess(delta)->void:
+	_time += delta
+	_wait -= delta
+	if _wait > 0.0 or _materials.empty():
+		return
+	_wait = 1.0 / updates_per_second
+
+	while not _spots.empty() and _time - _spots[0][1] >= lifetime:
+		_spots.pop_front()
+
+	var dt: float = max(_time - _prev_time, 0.001)
+	_prev_time = _time
+	var still := []                # [distance to camera, position, strength]
+	var cam = get_viewport().get_camera()
+
+	for obj in get_tree().get_nodes_in_group("foam_makers"):
+		var p: Vector3 = obj.global_transform.origin
+		var flat := Vector2(p.x, p.z)
+		var level = _cells.get(_cell(flat))
+		if level == null:
+			continue
+		var e := _extent(obj)
+		if p.y + e.x > level + reach or p.y + e.y < level - reach:
+			continue
+		var id = obj.get_instance_id()
+		# rings fade in when it stops and fade out when it moves
+		var speed: float = flat.distance_to(_prev.get(id, flat)) / dt
+		_prev[id] = flat
+		var calm: float = _calm.get(id, 0.0)
+		calm = clamp(calm + dt * (1.5 if speed < still_speed else -3.0), 0.0, 1.0)
+		_calm[id] = calm
+		if calm > 0.0:
+			var d: float = cam.global_transform.origin.distance_squared_to(p) if cam else 0.0
+			still.append([d, flat, calm])
+
+		if not _last.has(id):
+			_last[id] = flat
+		elif flat.distance_to(_last[id]) >= spacing:
+			_spots.append([flat, _time])
+			_last[id] = flat
+
+	while _spots.size() > SLOTS:
+		_spots.pop_front()
+
+	still.sort_custom(self, "_nearer")
+
+	# nothing to draw and the shader is already cleared: do no work
+	if _spots.empty() and still.empty() and not _dirty:
+		return
+	_dirty = not (_spots.empty() and still.empty())
+
+	for i in STILL_SLOTS:
+		var r := Plane(0, 0, 0, 0)
+		if i < still.size():
+			var q: Vector2 = still[i][1]
+			r = Plane(q.x, q.y, ring_radius, still[i][2])
+		for m in _materials:
+			m.set_shader_param("still_%d" % i, r)
+
+	for i in SLOTS:
+		var v := Plane(0, 0, 0, 0)  # four floats, matches a vec4 uniform
+		if i < _spots.size():
+			var pos: Vector2 = _spots[i][0]
+			var age: float = _time - _spots[i][1]
+			v = Plane(pos.x, pos.y, start_radius + age * grow_speed, strength * (1.0 - age / lifetime))
+		for m in _materials:
+			m.set_shader_param("wake_%d" % i, v)
+
+func _nearer(a, b) -> bool:
+	return a[0] < b[0]
