@@ -1,0 +1,583 @@
+shader_type spatial;
+// WATER SHADER for ocean made of tiled giant boxes (GLES2, Godot 3.6)
+render_mode unshaded, blend_mix, depth_draw_opaque, cull_disabled;
+
+const float PI = 3.14159265359;
+
+// ---------- lights (set from script, same names as the sky shader) ----------
+uniform vec3 sun_direction = vec3(0.3, 0.6, -0.7);
+uniform vec3 moon_direction = vec3(0.0, -1.0, 0.0);
+uniform float moon_strength : hint_range(0.0, 1.0) = 0.35;
+uniform vec4 night_ambient : hint_color = vec4(0.03, 0.05, 0.12, 1.0);
+uniform vec4 moon_tint : hint_color = vec4(0.45, 0.55, 0.9, 1.0);
+uniform vec4 sunset_light_color : hint_color = vec4(1.0, 0.55, 0.35, 1.0);
+uniform vec4 moon_color : hint_color = vec4(1.0, 0.95, 0.7, 1.0);
+
+// ---------- sky colors (keep identical to the sky material) ----------
+uniform vec4 day_top_color_u : hint_color = vec4(0.1, 0.6, 1.0, 1.0);
+uniform vec4 day_bottom_color_u : hint_color = vec4(0.4, 0.8, 1.0, 1.0);
+uniform vec4 sunset_top_color_u : hint_color = vec4(0.7, 0.75, 1.0, 1.0);
+uniform vec4 sunset_bottom_color_u : hint_color = vec4(1.0, 0.5, 0.7, 1.0);
+uniform vec4 night_top_color_u : hint_color = vec4(0.02, 0.0, 0.04, 1.0);
+uniform vec4 night_bottom_color_u : hint_color = vec4(0.1, 0.0, 0.2, 1.0);
+uniform vec4 horizon_color_u : hint_color = vec4(0.0667, 0.4431, 0.6588, 1.0);  // #1171a8
+
+// ---------- water surface ----------
+uniform vec4 deep_color : hint_color = vec4(0.01, 0.11, 0.20, 1.0);
+uniform vec4 scatter_color : hint_color = vec4(0.02, 0.36, 0.40, 1.0);
+uniform sampler2D albedo_texture : hint_albedo;
+uniform float texture_scale = 1.0;
+uniform vec4 far_color : hint_color = vec4(0.05, 0.2, 0.35, 1.0);
+uniform float far_color_strength = 0.5;
+uniform float detail_scale = 3.0;
+uniform float detail_strength = 0.35;
+uniform bool no_tile = true;
+uniform float wave_speed = 0.3;
+uniform float wave_strength = 0.015;
+uniform float wave_frequency = 4.0;
+uniform float original_mix : hint_range(0.0, 1.0) = 0.7;  // 0 = dark waves only, 1 = your texture colours
+
+uniform float swell_size = 6.0;      // world units per big wave
+uniform float swell_height = 0.45;   // slope of the waves (choppiness)
+uniform float swell_speed = 1.0;
+uniform float ripple_strength = 1.0;    // small moving ripples near the camera
+uniform float ripple_distance = 40.0;   // where the small ripples have faded out
+uniform float big_wave_start = 120.0;    // distance where waves start getting bigger
+uniform float big_wave_full = 300.0;    // distance where only the biggest waves remain
+uniform float wave_vanish = 500.0;      // distance where waves are almost invisible
+
+uniform float fade_near = 5.0;
+uniform float fade_far = 60.0;
+uniform float near_alpha : hint_range(0.0, 1.0) = 0.65;
+uniform float reflect_strength : hint_range(0.0, 1.0) = 0.7;
+
+uniform float sparkle_strength = 0.6;
+uniform float sparkle_scale = 40.0;
+uniform vec4 sparkle_color : hint_color = vec4(1.0, 0.98, 0.9, 1.0);
+
+uniform float sun_glint = 0.9;
+uniform float sun_glint_sharpness = 400.0;
+
+uniform float haze_start = 60.0;
+uniform float haze_end = 200.0;
+
+uniform float shore_fade = 1.5;
+uniform float foam_width = 0.35;
+uniform float foam_strength = 0.4;
+uniform vec4 foam_color : hint_color = vec4(0.9, 0.97, 1.0, 1.0);
+uniform float wake_foam_scale = 4.0;    // higher = finer foam
+uniform float wake_foam_amount : hint_range(0.0, 2.0) = 1.0;
+uniform vec4 wake_water_color : hint_color = vec4(0.25, 0.70, 0.72, 1.0);  // churned water around the foam
+
+// ---------- object foam (filled by water_foam.gd) ----------
+// each one: x = world x, y = world z, z = radius, w = strength
+uniform vec4 wake_0 = vec4(0.0);
+uniform vec4 wake_1 = vec4(0.0);
+uniform vec4 wake_2 = vec4(0.0);
+uniform vec4 wake_3 = vec4(0.0);
+uniform vec4 wake_4 = vec4(0.0);
+uniform vec4 wake_5 = vec4(0.0);
+uniform vec4 wake_6 = vec4(0.0);
+uniform vec4 wake_7 = vec4(0.0);
+uniform vec4 wake_8 = vec4(0.0);
+uniform vec4 wake_9 = vec4(0.0);
+uniform vec4 wake_10 = vec4(0.0);
+uniform vec4 wake_11 = vec4(0.0);
+uniform vec4 wake_12 = vec4(0.0);
+uniform vec4 wake_13 = vec4(0.0);
+uniform vec4 wake_14 = vec4(0.0);
+uniform vec4 wake_15 = vec4(0.0);
+
+// ---------- foam while moving ----------
+uniform sampler2D foam_noise_tex : hint_black;  // put a seamless noise here
+uniform bool use_foam_noise = false;            // tick after assigning the texture
+uniform float foam_noise_scale = 0.35;
+uniform float wake_wave_strength : hint_range(0.0, 2.0) = 0.8;  // small waves around the foam
+
+// ---------- ripples while standing still (filled by water_foam.gd) ----------
+uniform vec4 still_0 = vec4(0.0);
+uniform vec4 still_1 = vec4(0.0);
+uniform vec4 still_2 = vec4(0.0);
+uniform vec4 still_3 = vec4(0.0);
+uniform float ring_inner_radius = 0.9;  // no rings this close to the object, so they don't cover it, change it if you dont have render priority issues, i need it for fake decals only
+uniform float ring_spacing = 0.55;   // world units between rings
+uniform float ring_speed = 0.6;      // how fast rings travel outwards
+uniform float ring_strength : hint_range(0.0, 2.0) = 1.0;
+
+// ---------- underwater ----------
+uniform float uw_clear_distance = 4.0;   // closer than this: nearly true colours
+uniform float uw_tint_distance = 18.0;   // farther than this: full water tint
+uniform float box_half_extent = 1.0;
+uniform bool debug_underwater = false;
+uniform vec4 uw_water_color : hint_color = vec4(0.0, 0.34, 0.47, 1.0);
+uniform vec4 uw_filter : hint_color = vec4(0.50, 0.88, 0.96, 1.0);  // tint on everything seen underwater
+uniform float underwater_ambient : hint_range(0.0, 1.0) = 0.35;
+uniform float uw_visibility = 30.0;  // distance at which things fade into the water
+uniform float depth_darkening : hint_range(0.0, 0.2) = 0.04;
+uniform float distortion : hint_range(0.0, 0.02) = 0.004;
+uniform float snell_cos : hint_range(0.5, 0.8) = 0.66;
+uniform vec4 caustic_color : hint_color = vec4(0.45, 0.9, 0.85, 1.0);
+uniform float caustic_power = 0.45;
+uniform float caustic_scale = 0.35;
+uniform float caustic_speed = 0.5;
+uniform vec4 shaft_color : hint_color = vec4(0.3, 0.75, 0.85, 1.0);
+uniform float shaft_power : hint_range(0.0, 1.0) = 0.18;
+uniform float shaft_scale = 10.0;
+uniform float shaft_fade : hint_range(0.0, 0.3) = 0.03;
+
+varying float cam_inside;
+varying float cam_below;
+varying float is_top;
+varying float cam_depth;
+varying vec3 up_n;
+varying vec3 surf_origin;
+varying vec3 world_pos;
+
+// ---------------------------------------------------------------------------
+float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}
+
+// slope of one travelling wave
+vec2 wave(vec2 p, vec2 dir, float freq, float speed, float t){
+	return dir * cos(dot(p, dir) * freq + t * speed);
+}
+
+// smooth overlapping waves in world space: no noise cells, so no squares
+vec2 wave_slope(vec2 p, float t, float detail){
+	// bend the coordinates so the waves don't form a regular grid
+	p += vec2(sin(p.y * 0.73 + t * 0.31), sin(p.x * 0.61 - t * 0.27)) * 0.9;
+	vec2 g = wave(p, vec2(0.80, 0.60), 1.9, 1.3, t) * 0.16;
+	g += wave(p, vec2(-0.47, 0.88), 2.7, 1.6, t) * 0.13;
+	g += wave(p, vec2(0.98, -0.20), 4.1, 2.1, t) * 0.09 * mix(0.3, 1.0, detail);
+	g += wave(p, vec2(-0.71, -0.70), 6.3, 2.6, t) * 0.07 * detail;
+	g += wave(p, vec2(0.17, 0.98), 9.7, 3.1, t) * 0.05 * detail;
+	return g;
+}
+
+vec2 rotate90(vec2 uv,float r){
+	if(r<0.25)return uv;
+	if(r<0.5)return vec2(uv.y,1.0-uv.x);
+	if(r<0.75)return vec2(1.0-uv.x,1.0-uv.y);
+	return vec2(1.0-uv.y,uv.x);
+}
+
+vec3 sample_no_tile(sampler2D tex,vec2 uv){
+	vec2 tile1=floor(uv),local1=fract(uv);
+	local1=rotate90(local1,hash(tile1));
+	if(hash(tile1+17.3)>0.5)local1.x=1.0-local1.x;
+	if(hash(tile1+53.7)>0.5)local1.y=1.0-local1.y;
+	vec3 c1=texture(tex,tile1+local1).rgb;
+	c1*=mix(0.97,1.03,hash(tile1+91.4));
+
+	vec2 uv2=uv+vec2(0.37,0.61);
+	vec2 tile2=floor(uv2),local2=fract(uv2);
+	local2=rotate90(local2,hash(tile2+127.0));
+	if(hash(tile2+201.0)>0.5)local2.x=1.0-local2.x;
+	if(hash(tile2+317.0)>0.5)local2.y=1.0-local2.y;
+	vec3 c2=texture(tex,tile2+local2).rgb;
+	c2*=mix(0.97,1.03,hash(tile2+411.0));
+
+	float e1=min(min(fract(uv.x),1.0-fract(uv.x)),min(fract(uv.y),1.0-fract(uv.y)));
+	float e2=min(min(fract(uv2.x),1.0-fract(uv2.x)),min(fract(uv2.y),1.0-fract(uv2.y)));
+	float w1=smoothstep(0.0,0.5,e1)+0.0001;
+	float w2=smoothstep(0.0,0.5,e2)+0.0001;
+
+	return (c1*w1+c2*w2)/(w1+w2);
+}
+
+float wake_spot(vec4 w, vec2 p){
+	if (w.w <= 0.0) return 0.0;
+	return (1.0 - smoothstep(w.z * 0.35, w.z, distance(p, w.xy))) * w.w;
+}
+
+// lumpy 0..1 pattern for foam clumps (smooth waves, no noise cells)
+float foam_lumps(vec2 p, float t){
+	p += vec2(sin(p.y * 1.7 + t), cos(p.x * 1.9 - t * 0.8)) * 0.55;
+	float v = sin(p.x * 2.1 + t * 0.7) * sin(p.y * 2.4 - t * 0.5);
+	vec2 q = mat2(vec2(0.80, 0.60), vec2(-0.60, 0.80)) * p;
+	v += sin(q.x * 4.3 - t) * sin(q.y * 3.9 + t * 0.9) * 0.7;
+	vec2 r = mat2(vec2(0.28, 0.96), vec2(-0.96, 0.28)) * p;
+	v += sin(r.x * 8.7 + t * 1.3) * sin(r.y * 9.4 - t * 1.1) * 0.45;
+	return clamp(0.5 + v * 0.4, 0.0, 1.0);
+}
+
+// xy = surface slope, z = height (-1..1) of rings spreading from a still object
+vec3 still_rings(vec4 w, vec2 p, float t){
+	if (w.w <= 0.0) return vec3(0.0);
+	vec2 d = p - w.xy;
+	float len = max(length(d), 0.001);
+	float fall = (1.0 - smoothstep(w.z * 0.3, w.z, len)) * smoothstep(ring_inner_radius, ring_inner_radius + 0.35, len) * w.w;
+	float ph = (len - t * ring_speed) * 6.28318 / ring_spacing + sin(atan(d.y, d.x + 0.0001) * 3.0 + t) * 0.6;
+	return vec3(d / len * cos(ph), sin(ph)) * fall;
+}
+
+float view_depth(float ndc_z, vec2 suv, mat4 inv_proj){
+	vec4 v = inv_proj * vec4(suv * 2.0 - 1.0, ndc_z * 2.0 - 1.0, 1.0);
+	return -(v.z / v.w);
+}
+
+vec3 sky_at(vec3 dir, vec3 L0, float sunset_amount, float night_amount){
+	float ey = abs(sin(dir.y * PI * 0.5));
+	vec3 c = mix(day_bottom_color_u.rgb, day_top_color_u.rgb, ey);
+	float sd = clamp(1.0 - pow(distance(dir, L0), 2.0), 0.0, 1.0);
+	vec3 s = mix(sunset_bottom_color_u.rgb, sunset_top_color_u.rgb, ey + 0.5);
+	s = mix(s, sunset_bottom_color_u.rgb, sunset_amount * sd);
+	c = mix(c, s, sunset_amount);
+	vec3 n = mix(night_bottom_color_u.rgb, night_top_color_u.rgb, ey);
+	return mix(c, n, night_amount);
+}
+
+float shaft_layer(vec2 p, float scale, float seed){
+	float x = p.x * scale + seed;
+	float cell = floor(x);
+	float f = fract(x);
+	float r1 = hash(vec2(cell, seed));
+	float r2 = hash(vec2(cell, seed + 3.1));
+	float r3 = hash(vec2(cell, seed + 7.7));
+	float tilt = (r2 - 0.5) * 0.3;
+	float center = 0.5 + (r1 - 0.5) * 0.3 + p.y * tilt;
+	float width = 0.06 + 0.08 * r3;
+	float beam = 1.0 - smoothstep(0.0, width, abs(f - center));
+	float flick = 0.6 + 0.4 * sin(TIME * (0.4 + r3) + r1 * 6.28);
+	return beam * flick * (0.4 + 0.6 * r2);
+}
+
+float caustic(vec2 uv, float t){
+	vec2 p = mod(uv * 6.28318, 6.28318) - 250.0;
+	vec2 i = p;
+	float c = 1.0;
+	float inten = 0.005;
+	for (int n = 0; n < 3; n++) {
+		float tt = t * (1.0 - (3.5 / float(n + 1)));
+		i = p + vec2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+		c += 1.0 / length(vec2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
+	}
+	c /= 3.0;
+	c = 1.17 - pow(abs(c), 1.4);
+	return clamp(pow(abs(c), 8.0), 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+void vertex(){
+	is_top = step(0.5, NORMAL.y);
+	world_pos = (WORLD_MATRIX * vec4(VERTEX, 1.0)).xyz;
+
+	vec3 d = CAMERA_MATRIX[3].xyz - WORLD_MATRIX[3].xyz;
+	vec3 ax = WORLD_MATRIX[0].xyz;
+	vec3 ay = WORLD_MATRIX[1].xyz;
+	vec3 az = WORLD_MATRIX[2].xyz;
+	vec3 local = vec3(dot(d, ax) / dot(ax, ax), dot(d, ay) / dot(ay, ay), dot(d, az) / dot(az, az));
+	vec3 a = abs(local);
+	// how far above the surface the near plane can still reach into the water
+	float near_dist = PROJECTION_MATRIX[3][2] / (PROJECTION_MATRIX[2][2] - 1.0);
+	float margin = near_dist * (1.0 + 1.0 / abs(PROJECTION_MATRIX[1][1])) / length(ay);
+	cam_inside = step(max(a.x, a.z), box_half_extent)
+		* step(-box_half_extent, local.y) * step(local.y, box_half_extent + margin);
+	cam_below = step(local.y, box_half_extent);
+
+	up_n = normalize(ay);
+	surf_origin = (WORLD_MATRIX * vec4(0.0, box_half_extent, 0.0, 1.0)).xyz;
+	cam_depth = dot(surf_origin - CAMERA_MATRIX[3].xyz, up_n);
+
+	if (cam_inside > 0.5) {
+		if (NORMAL.y > 0.5) {
+			POSITION = vec4(sign(VERTEX.x), sign(VERTEX.z), -0.999, 1.0);
+		} else {
+			POSITION = vec4(2.0, 2.0, 2.0, 1.0);
+		}
+	} else {
+		POSITION = PROJECTION_MATRIX * INV_CAMERA_MATRIX * WORLD_MATRIX * vec4(VERTEX, 1.0);
+	}
+}
+
+void fragment()
+{
+	// ================= day / night lighting =================
+	vec3 L0 = normalize(sun_direction);
+	vec3 L1 = normalize(moon_direction);
+	float sunset_amount = clamp(0.5 - abs(L0.y), 0.0, 0.5) * 2.0;
+	float night_amount = clamp(-L0.y + 0.7, 0.0, 1.0);
+	float sun_light = smoothstep(-0.12, 0.25, L0.y);
+	float moon_light = smoothstep(-0.05, 0.3, L1.y) * (1.0 - sun_light) * moon_strength;
+	vec3 warm = mix(vec3(1.0), sunset_light_color.rgb, sunset_amount * 0.8);
+	vec3 light_tint = clamp(warm * sun_light + moon_tint.rgb * moon_light + night_ambient.rgb, 0.0, 1.0);
+
+	if (cam_inside > 0.5) {
+		// ================= UNDERWATER =================
+		if (debug_underwater) {
+			ALBEDO = texture(SCREEN_TEXTURE, SCREEN_UV).rgb;
+			ALPHA = 1.0;
+		} else {
+			// where this pixel starts (on the near plane): above or below the water?
+			vec4 np = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, -1.0, 1.0);
+			np.xyz /= np.w;
+			float start_h = dot((CAMERA_MATRIX * vec4(np.xyz, 1.0)).xyz - surf_origin, up_n);
+
+			vec2 wob = vec2(
+				sin(SCREEN_UV.y * 20.0 + TIME * 1.5),
+				cos(SCREEN_UV.x * 20.0 + TIME * 1.2)
+			) * distortion;
+
+			float depth = texture(DEPTH_TEXTURE, SCREEN_UV).r;
+			vec4 vp = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+			vp.xyz /= vp.w;
+			float scene_dist = min(length(vp.xyz), 300.0);
+			vec3 wdir = normalize((CAMERA_MATRIX * vec4(vp.xyz, 0.0)).xyz);
+			vec3 cam = CAMERA_MATRIX[3].xyz;
+			vec3 wpos = cam + wdir * scene_dist;
+
+			float cdepth = max(cam_depth, 0.0);
+
+			// light underwater never drops below the ambient floor
+			vec3 uw_light = clamp(light_tint, vec3(underwater_ambient), vec3(1.0));
+			float depth_light = mix(0.3, 1.0, exp(-cdepth * depth_darkening));
+			vec3 water = uw_water_color.rgb * uw_light * depth_light;
+			// brighter looking up, darker looking down
+			float updot = dot(wdir, up_n);
+			vec3 fog_col = water * mix(0.35, 1.0, smoothstep(-0.8, 0.1, updot));
+			fog_col += water * 0.5 * smoothstep(0.1, 0.9, updot);
+
+			// --- geometry / scene (clamped and tinted, so it cannot turn white) ---
+			vec3 scene = min(texture(SCREEN_TEXTURE, SCREEN_UV + wob).rgb, vec3(1.0));
+			float far_amount = smoothstep(uw_clear_distance, max(uw_tint_distance, uw_clear_distance + 0.1), scene_dist);
+			vec3 geo = scene * uw_filter.rgb * mix(vec3(1.0), uw_light, 0.5) * depth_light;
+
+			float geom = 1.0 - step(0.9999, depth);
+			float below = max(-dot(wpos - surf_origin, up_n), 0.0);
+			float caus = caustic(wpos.xz * caustic_scale, TIME * caustic_speed);
+			float caus_light = sun_light + moon_light * 0.3;
+			// multiplied by the surface colour: lights up the ground without painting it white
+			geo *= 1.0 + caustic_color.rgb * caus * caustic_power * 2.0 * far_amount * caus_light * geom * exp(-below * 0.15);
+
+			// red dies first, then green, then blue
+			vec3 trans = exp(-vec3(2.2, 1.2, 0.9) * max(scene_dist - uw_clear_distance, 0.0) / max(uw_visibility, 1.0));
+			trans *= geom; // empty background is pure water
+			geo = mix(fog_col, geo, trans);
+
+			// --- the water surface seen from below ---
+			float surf_dist = cdepth / max(updot, 0.0001);
+			float hit = step(0.0001, updot) * step(surf_dist, scene_dist);
+
+			vec3 hp = cam + wdir * surf_dist;
+			vec2 slope = wave_slope(hp.xz / swell_size, TIME * swell_speed, exp(-surf_dist * 0.05));
+			float win = smoothstep(snell_cos - 0.04, snell_cos + 0.04, updot + (slope.x + slope.y) * 0.07);
+			vec3 above = min(texture(SCREEN_TEXTURE, SCREEN_UV + slope * 0.02).rgb, vec3(1.0));
+			above *= vec3(0.55, 0.88, 0.95) * depth_light;
+			above += (1.0 - above) * water * clamp((slope.x + slope.y) * 1.4, 0.0, 0.8);
+			vec3 tir = water * (0.8 + clamp(slope.x - slope.y, -0.5, 0.5) * 0.6);
+			vec3 surf = mix(tir, above, win);
+			surf = mix(fog_col, surf, exp(-surf_dist * 1.2 / max(uw_visibility, 1.0)));
+
+			vec3 col = mix(geo, surf, hit);
+
+			// --- light shafts ---
+			vec2 sp = vec2(atan(wdir.z, wdir.x) / PI, wdir.y);
+			float shafts = shaft_layer(sp, shaft_scale, 0.0) + shaft_layer(sp, shaft_scale * 1.7, 11.3) * 0.7;
+			shafts *= smoothstep(-0.2, 0.8, wdir.y) * exp(-cdepth * shaft_fade) * (sun_light + moon_light * 0.4);
+			vec3 sh = shaft_color.rgb * mix(vec3(1.0), sunset_light_color.rgb, sunset_amount * 0.6);
+			// screen blend: never exceeds 1
+			col += (1.0 - col) * clamp(sh * shafts * shaft_power, 0.0, 1.0) * mix(1.0, far_amount, geom * (1.0 - hit));
+
+			// --- camera on the waterline: the part of the screen that is above water ---
+			float out_a = 1.0;
+			if (start_h > 0.0) {
+				out_a = 0.0; // fully see-through: sky and land stay exactly as rendered
+				float t_surf = max(-cam_depth, 0.001) / max(-updot, 0.0001);
+				if (updot < 0.0 && t_surf < scene_dist) {
+					vec3 sp_w = cam + wdir * t_surf;
+					vec2 s2 = wave_slope(sp_w.xz / swell_size, TIME * swell_speed, exp(-t_surf * 0.04)) * swell_height;
+					vec3 n2 = normalize(vec3(-s2.x, 1.0, -s2.y));
+					float nv = clamp(dot(n2, -wdir), 0.0, 1.0);
+					vec3 r2 = reflect(wdir, n2);
+					r2.y = abs(r2.y);
+					vec3 tex2 = texture(albedo_texture, sp_w.xz / swell_size * texture_scale + s2 * 0.1).rgb;
+					vec3 body2 = mix(mix(deep_color.rgb, scatter_color.rgb, nv), tex2, original_mix) * light_tint;
+					float f2 = (0.02 + 0.98 * pow(1.0 - nv, 5.0)) * reflect_strength;
+					vec3 water2 = mix(body2, sky_at(r2, L0, sunset_amount, night_amount), f2);
+					col = water2;
+					out_a = mix(near_alpha, 1.0, 1.0 - nv);
+				}
+			}
+			// thin bright line where the water surface cuts the view
+			float px = 2.0 * abs(np.z) * INV_PROJECTION_MATRIX[1][1] / VIEWPORT_SIZE.y; // size of one pixel
+			float line_a = (1.0 - smoothstep(0.0, px * 3.0, abs(start_h))) * 0.5;
+			col = mix(col, foam_color.rgb * light_tint, line_a);
+			out_a = max(out_a, line_a);
+
+			ALBEDO = col;
+			ALPHA = out_a;
+		}
+	} else {
+		// ================= ABOVE WATER =================
+		if (is_top < 0.5 || cam_below > 0.5) {
+			discard;
+		}
+
+		float dist = length(VERTEX);
+		float t = smoothstep(fade_near, fade_far, dist);
+		float haze = smoothstep(haze_start, haze_end, dist);
+
+		// --- moving waves ---
+		// farther away: blend into bigger and bigger waves, each turned differently
+		vec2 wp = world_pos.xz / swell_size;
+		float wt = TIME * swell_speed;
+		float mid_w = smoothstep(big_wave_start, (big_wave_start + big_wave_full) * 0.5, dist);
+		float big_w = smoothstep((big_wave_start + big_wave_full) * 0.5, big_wave_full, dist);
+		vec2 slope = wave_slope(wp, wt, exp(-dist * 0.08));
+		slope = mix(slope, wave_slope(mat2(vec2(0.80, 0.60), vec2(-0.60, 0.80)) * wp * 0.37 + 17.3, wt * 0.65, 0.3), mid_w);
+		slope = mix(slope, wave_slope(mat2(vec2(0.28, 0.96), vec2(-0.96, 0.28)) * wp * 0.13 + 41.7, wt * 0.4, 0.0), big_w);
+		float wave_vis = 1.0 - 0.9 * smoothstep(big_wave_start, wave_vanish, dist);
+		slope *= swell_height * wave_vis;
+		// small, fast ripples so the water close to you is always moving
+		float ripple_fade = 1.0 - smoothstep(ripple_distance * 0.3, ripple_distance, dist);
+		vec2 ripple = wave_slope(wp * 4.3 + 7.1, wt * 1.8, ripple_fade) * ripple_strength * ripple_fade;
+		slope += ripple * 0.35;
+		float wake = 0.0;
+		// bend the lookup so the trail has ragged edges instead of round circles
+		vec2 wpt = world_pos.xz + vec2(
+			sin(world_pos.z * 3.1 + TIME * 1.4) + sin(world_pos.z * 7.3 - TIME),
+			cos(world_pos.x * 3.7 - TIME * 1.2) + sin(world_pos.x * 6.1 + TIME)) * 0.12;
+		wake = max(wake, wake_spot(wake_0, wpt));
+		wake = max(wake, wake_spot(wake_1, wpt));
+		wake = max(wake, wake_spot(wake_2, wpt));
+		wake = max(wake, wake_spot(wake_3, wpt));
+		wake = max(wake, wake_spot(wake_4, wpt));
+		wake = max(wake, wake_spot(wake_5, wpt));
+		wake = max(wake, wake_spot(wake_6, wpt));
+		wake = max(wake, wake_spot(wake_7, wpt));
+		wake = max(wake, wake_spot(wake_8, wpt));
+		wake = max(wake, wake_spot(wake_9, wpt));
+		wake = max(wake, wake_spot(wake_10, wpt));
+		wake = max(wake, wake_spot(wake_11, wpt));
+		wake = max(wake, wake_spot(wake_12, wpt));
+		wake = max(wake, wake_spot(wake_13, wpt));
+		wake = max(wake, wake_spot(wake_14, wpt));
+		wake = max(wake, wake_spot(wake_15, wpt));
+		wake = clamp(wake * wake_foam_amount, 0.0, 1.0);
+		// rings around objects standing still
+		vec3 rings = still_rings(still_0, world_pos.xz, TIME) + still_rings(still_1, world_pos.xz, TIME)
+			+ still_rings(still_2, world_pos.xz, TIME) + still_rings(still_3, world_pos.xz, TIME);
+		rings *= ring_strength;
+		slope += rings.xy * 0.3;
+		// choppy little waves where something is moving
+		float churn_h = 0.0;
+		if (wake > 0.001) {
+			vec2 c = world_pos.xz * 5.0 + vec2(sin(world_pos.z * 2.3 + TIME), cos(world_pos.x * 2.7 - TIME));
+			vec2 churn = wave_slope(c, TIME * 3.0, 1.0);
+			slope += churn * wake * wake_wave_strength;
+			churn_h = (churn.x + churn.y) * wake * wake_wave_strength;
+		}
+		vec3 wn = normalize(vec3(-slope.x, 1.0, -slope.y));
+		vec3 wv = normalize((CAMERA_MATRIX * vec4(VIEW, 0.0)).xyz);
+		float ndv = clamp(dot(wn, wv), 0.0, 1.0);
+		float fres = (0.02 + 0.98 * pow(1.0 - ndv, 5.0)) * reflect_strength;
+		vec3 r = reflect(-wv, wn);
+		r.y = abs(r.y);
+
+		// --- water body: dark blue, turquoise where you look into a wave ---
+		vec3 body = mix(deep_color.rgb, scatter_color.rgb, clamp(ndv * 0.55 + (slope.x + slope.y) * 0.5, 0.0, 1.0));
+		vec2 uv = UV * texture_scale;
+		uv += vec2(0.012, 0.007) * TIME;
+		uv += vec2(
+			sin(uv.y * wave_frequency + TIME * wave_speed),
+			cos(uv.x * wave_frequency + TIME * wave_speed)
+		) * wave_strength;
+
+		uv += ripple * 0.045; // the ripples bend the texture
+		vec3 ocean_color;
+		if (no_tile) {
+			ocean_color = sample_no_tile(albedo_texture, uv);
+		} else {
+			ocean_color = texture(albedo_texture, uv).rgb;
+		}
+
+		vec3 detail = texture(albedo_texture, UV * texture_scale * detail_scale - vec2(TIME * 0.02, TIME * 0.015)).rgb;
+		ocean_color = mix(ocean_color, ocean_color * detail * 1.8, detail_strength * (1.0 - t));
+		// the texture also gets bigger and fainter, so its tiling doesn't show far away
+		vec3 big_tex = texture(albedo_texture, uv.yx * 0.17 + vec2(0.003, 0.002) * TIME).rgb;
+		ocean_color = mix(ocean_color, big_tex, mid_w);
+		vec3 huge_tex = texture(albedo_texture, uv * 0.047 - vec2(0.001, 0.0015) * TIME).rgb;
+		ocean_color = mix(ocean_color, huge_tex, big_w);
+		// a large mip bias picks a very blurry level, i.e. the texture's average colour
+		vec3 flat_tex = texture(albedo_texture, vec2(0.5), 16.0).rgb;
+		ocean_color = mix(ocean_color, flat_tex, 1.0 - wave_vis);
+		ocean_color = mix(ocean_color, far_color.rgb, t * far_color_strength);
+		float blotch = texture(albedo_texture, UV * texture_scale * 0.15 + vec2(TIME * 0.005)).r;
+		ocean_color *= mix(0.8, 1.2, blotch);
+		body = mix(body, ocean_color, original_mix);
+		body *= 1.0 + clamp(ripple.x + ripple.y, -0.5, 0.5) * 0.45; // light and shade on each ripple
+		// light crests and dark troughs give the ripples depth
+		body *= 1.0 + clamp(rings.z * 0.35 + churn_h * 0.8, -0.35, 0.5);
+		body *= light_tint;
+
+		vec2 sp = world_pos.xz * texture_scale * sparkle_scale / swell_size;
+		vec2 cell = floor(sp);
+		float h = hash(mod(cell, 289.0));
+		float h2 = hash(mod(cell, 289.0) + 7.7);
+		float h3 = hash(mod(cell, 289.0) + 13.1);
+		vec2 spos = vec2(0.2 + 0.6 * h2, 0.2 + 0.6 * h3);
+		float tw_speed = 3.0 + 4.0 * h2;
+		float twinkle = pow(max(0.0, sin(TIME * tw_speed + h * 40.0)), 40.0) * step(0.97, h);
+		float sparkle = twinkle * smoothstep(0.12, 0.0, length(fract(sp) - spos)) * (1.0 - t);
+		float sparkle_light = sun_light + moon_light * 0.6;
+
+		vec3 refl = sky_at(r, L0, sunset_amount, night_amount) * vec3(0.8, 0.9, 0.95);
+
+		float sglint = pow(max(dot(r, L0), 0.0), sun_glint_sharpness) * smoothstep(0.0, 0.08, L0.y);
+		vec3 sglint_col = mix(vec3(1.0, 0.95, 0.85), vec3(1.0, 0.5, 0.25), sunset_amount);
+		float mglint = pow(max(dot(r, L1), 0.0), sun_glint_sharpness * 0.5) * smoothstep(0.0, 0.08, L1.y) * (1.0 - sun_light);
+
+		vec3 col = mix(body, refl, fres);
+		col += sparkle_color.rgb * sparkle * sparkle_strength * sparkle_light;
+		col += sglint_col * sglint * sun_glint * (1.0 - haze);
+		col += moon_color.rgb * mglint * sun_glint * 0.8 * (1.0 - haze);
+
+		vec3 hdir = normalize(vec3(-wv.x, 0.0, -wv.z) + vec3(0.0001));
+		vec3 hsky = sky_at(hdir, L0, sunset_amount, night_amount);
+		vec3 hc = mix(horizon_color_u.rgb, hsky, night_amount * 0.9);
+		col = mix(col, hc, haze);
+
+		float scene_d = view_depth(texture(DEPTH_TEXTURE, SCREEN_UV).r, SCREEN_UV, INV_PROJECTION_MATRIX);
+		float surf_d = view_depth(FRAGCOORD.z, SCREEN_UV, INV_PROJECTION_MATRIX);
+		float diff = max(scene_d - surf_d, 0.0);
+		float edge = smoothstep(0.0, shore_fade, diff);
+
+		float foam_noise = texture(albedo_texture, uv * 1.5 + vec2(TIME * 0.03, 0.0)).r;
+		float foam = (1.0 - smoothstep(0.0, foam_width, diff + (foam_noise - 0.5) * foam_width * 0.6)) * foam_strength;
+		col = mix(col, foam_color.rgb * clamp(light_tint + vec3(0.15), 0.0, 1.0), clamp(foam, 0.0, 1.0));
+
+		// --- foam left by moving objects ---
+		float wfoam = 0.0;
+		if (wake > 0.001) {
+			// fine lace from your texture, two layers sliding against each other
+			vec2 f1 = world_pos.xz * wake_foam_scale * 0.22 + slope * 0.12;
+			float l1 = texture(albedo_texture, f1 + vec2(TIME * 0.035, 0.0)).r;
+			float l2 = texture(albedo_texture, f1.yx * 1.63 - vec2(0.0, TIME * 0.045)).r;
+			float lace = smoothstep(0.08, 0.7, max(l1, l2));
+			float froth = foam_lumps(world_pos.xz * wake_foam_scale + slope * 0.6, TIME * 1.5);
+			if (use_foam_noise) {
+				vec2 np = world_pos.xz * foam_noise_scale + slope * 0.08;
+				froth = (texture(foam_noise_tex, np + TIME * vec2(0.04, 0.02)).r
+					+ texture(foam_noise_tex, np * 1.7 - TIME * vec2(0.03, 0.05)).r) * 0.5;
+				froth = clamp((froth - 0.5) * 2.0 + 0.5, 0.0, 1.0);
+			}
+			// dense and frothy at the source, thinning into soft lace behind
+			float dense = smoothstep(0.55, 0.95, wake) * smoothstep(0.25, 0.8, froth + lace * 0.5);
+			float thin = smoothstep(0.0, 0.5, wake) * lace * (0.5 + 0.5 * froth);
+			wfoam = clamp(dense * 0.85 + thin * 0.75, 0.0, 0.92);
+			vec3 flit = clamp(light_tint + vec3(0.1), 0.0, 1.0);
+			vec3 fcol = mix(vec3(0.62, 0.84, 0.90), foam_color.rgb, clamp(dense + lace * 0.5, 0.0, 1.0)) * flit;
+			float halo = smoothstep(0.0, 0.8, wake) * 0.3;
+			col = mix(col, wake_water_color.rgb * light_tint, halo);
+			fcol *= 1.0 + clamp(churn_h * 0.7, -0.25, 0.15); // foam follows the little waves
+			col = mix(col, fcol, wfoam);
+			wfoam = max(wfoam, halo);
+		}
+
+		float crest = smoothstep(0.55, 1.0, rings.z) * (1.0 - wfoam);
+		col = mix(col, foam_color.rgb * light_tint, crest * 0.2);
+
+		ALBEDO = col;
+		float a = mix(near_alpha, 1.0, clamp(max(max(t, haze), fres * 2.0 + sparkle + sglint + mglint + (1.0 - ndv) * 0.6), 0.0, 1.0));
+		ALPHA = max(a * edge, wfoam); // rings never make the water more solid
+	}
+}
